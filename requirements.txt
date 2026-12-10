@@ -4,6 +4,4 @@ pydantic
 pypdf
 python-docx
 pillow
-chromadb
-sentence-transformers
 groq
