@@ -1,4 +1,5 @@
 import os
+import re
 import base64
 from io import BytesIO
 from pathlib import Path
@@ -10,26 +11,23 @@ from pydantic import BaseModel
 from pypdf import PdfReader
 import docx
 from PIL import Image
-import chromadb
-from chromadb.utils import embedding_functions
 from groq import Groq
 
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
 DOCS_FOLDER = "./my_docs"
-CHROMA_PATH = "./chroma_db"
-COLLECTION_NAME = "personal_portfolio"
 
 TEXT_MODEL = "openai/gpt-oss-120b"
 VISION_MODEL = "qwen/qwen3.8-27b"
 
 client = Groq(api_key=GROQ_API_KEY)
-collection = None
+knowledge_chunks: list[dict] = []
 
 
 def image_to_data_url(image_path: Path) -> str:
     img = Image.open(image_path).convert("RGB")
+    img.thumbnail((1024, 1024))
     buffered = BytesIO()
-    img.save(buffered, format="JPEG", quality=85)
+    img.save(buffered, format="JPEG", quality=80)
     b64_str = base64.b64encode(buffered.getvalue()).decode("utf-8")
     return f"data:image/jpeg;base64,{b64_str}"
 
@@ -50,18 +48,18 @@ def extract_text_from_file(file_path: Path) -> str:
             for table in doc.tables:
                 for row in table.rows:
                     text += " | ".join(cell.text.strip() for cell in row.cells) + "\n"
-        elif ext in [".png", ".jpg", ".jpeg", ".webp"]:
+        elif ext in [".png", ".jpg", ".jpeg", ".webp"] and GROQ_API_KEY:
             data_url = image_to_data_url(file_path)
             ocr_res = client.chat.completions.create(
                 model=VISION_MODEL,
                 messages=[{
                     "role": "user",
                     "content": [
-                        {"type": "text", "text": "Extract key visible text, certificate titles, dates, names, and details concisely from this image. Plain text only, no extra explanation."},
+                        {"type": "text", "text": "Extract key visible text, certificate titles, dates, names, and details concisely. Plain text only."},
                         {"type": "image_url", "image_url": {"url": data_url}}
                     ]
                 }],
-                max_tokens=800,
+                max_tokens=600,
                 temperature=0.1,
             )
             text = (ocr_res.choices[0].message.content or "").strip()
@@ -72,7 +70,7 @@ def extract_text_from_file(file_path: Path) -> str:
     return text.strip()
 
 
-def chunk_text(text: str, chunk_size: int = 1000, overlap: int = 150) -> list[str]:
+def chunk_text(text: str, chunk_size: int = 1200, overlap: int = 150) -> list[str]:
     if not text:
         return []
     chunks = []
@@ -85,52 +83,50 @@ def chunk_text(text: str, chunk_size: int = 1000, overlap: int = 150) -> list[st
     return chunks
 
 
-def build_vector_db():
+def load_documents():
+    global knowledge_chunks
     Path(DOCS_FOLDER).mkdir(parents=True, exist_ok=True)
-    Path(CHROMA_PATH).mkdir(parents=True, exist_ok=True)
-
-    chroma_client = chromadb.PersistentClient(path=CHROMA_PATH)
-    embedding_fn = embedding_functions.SentenceTransformerEmbeddingFunction(
-        model_name="paraphrase-multilingual-MiniLM-L12-v2"
-    )
-
-    existing = [c.name for c in chroma_client.list_collections()]
-    if COLLECTION_NAME in existing:
-        chroma_client.delete_collection(name=COLLECTION_NAME)
-
-    col = chroma_client.create_collection(name=COLLECTION_NAME, embedding_function=embedding_fn)
-
     supported_exts = {".pdf", ".docx", ".png", ".jpg", ".jpeg", ".webp", ".txt", ".md"}
     files = [
         f for f in Path(DOCS_FOLDER).rglob("*")
         if f.is_file() and not f.name.startswith("~$") and f.suffix.lower() in supported_exts
     ]
 
-    ids, documents, metadatas = [], [], []
-    counter = 0
+    loaded = []
     for f in files:
-        chunks = chunk_text(extract_text_from_file(f))
-        for idx, chunk in enumerate(chunks):
-            counter += 1
-            ids.append(f"doc_{counter}")
-            documents.append(chunk)
-            metadatas.append({"source": f.name, "chunk_index": idx})
+        content = extract_text_from_file(f)
+        for idx, ch in enumerate(chunk_text(content)):
+            loaded.append({"source": f.name, "chunk": ch, "idx": idx})
+    knowledge_chunks = loaded
+    print(f"[Loaded {len(knowledge_chunks)} chunks from {len(files)} files]")
 
-    if documents:
-        col.add(ids=ids, documents=documents, metadatas=metadatas)
-    return col
+
+def select_relevant_chunks(question: str, top_k: int = 8) -> list[dict]:
+    if not knowledge_chunks:
+        return []
+    terms = [t.lower() for t in re.findall(r"[\w\u1000-\u109F]+", question) if len(t) > 1]
+    if not terms:
+        return knowledge_chunks[:top_k]
+
+    scored = []
+    for item in knowledge_chunks:
+        low = item["chunk"].lower()
+        score = sum(low.count(t) for t in terms)
+        scored.append((score, item))
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    best = [item for score, item in scored[:top_k] if score > 0]
+    return best if best else knowledge_chunks[:top_k]
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global collection
-    collection = build_vector_db()
+    load_documents()
     yield
 
 
 app = FastAPI(lifespan=lifespan)
 
-# Google Sites iframe မှ ခေါ်ယူနိုင်ရန် CORS ဖွင့်ပေးခြင်း
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -146,25 +142,19 @@ class ChatRequest(BaseModel):
 
 @app.get("/")
 def health_check():
-    return {"status": "Portfolio RAG API is running"}
+    return {"status": "Portfolio RAG API is running", "chunks": len(knowledge_chunks)}
 
 
 @app.post("/chat")
 def chat_endpoint(req: ChatRequest):
     q = req.question.strip()
-    if not q or collection is None:
+    if not q or not knowledge_chunks:
         return {"answer": "ရှာမတွေ့ပါ"}
 
-    results = collection.query(query_texts=[q], n_results=10)
-    docs = results.get("documents", [[]])[0]
-    metas = results.get("metadatas", [[]])[0]
-
-    if not docs:
-        return {"answer": "ရှာမတွေ့ပါ"}
-
+    selected = select_relevant_chunks(q, top_k=8)
     context_block = "\n\n---\n\n".join(
-        f"[Source: {m.get('source', 'unknown')}]\n{d}"
-        for d, m in zip(docs, metas)
+        f"[Source: {item['source']}]\n{item['chunk']}"
+        for item in selected
     )
 
     prompt = f"""You are Saw Kyaw Moe Min's personal portfolio assistant.
